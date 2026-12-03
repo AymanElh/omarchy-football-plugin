@@ -190,5 +190,95 @@ class CommandSmokeTests(unittest.TestCase):
         self.assertEqual(self.run_api("league-matches", "")["matches"], [])
 
 
+def round_robin(teams, start="2026-08-14"):
+    """Double round-robin fixtures (circle method), one matchday a week.
+    Returns (events, truth) with truth = {event id: matchday}."""
+    from datetime import date, timedelta
+    teams = list(teams)
+    n = len(teams)
+    rounds, rotation = [], teams[:]
+    for _ in range(n - 1):
+        rounds.append([(rotation[i], rotation[n - 1 - i]) for i in range(n // 2)])
+        rotation = [rotation[0]] + [rotation[-1]] + rotation[1:-1]
+    rounds += [[(b, a) for a, b in r] for r in rounds]
+    first = date.fromisoformat(start)
+    events, truth = [], {}
+    for md, pairs in enumerate(rounds, start=1):
+        for k, (home, away) in enumerate(pairs):
+            eid = f"{md}-{k}"
+            day = first + timedelta(days=7 * (md - 1) + (k % 3))
+            events.append({"id": eid, "date": f"{day.isoformat()}T19:00Z", "home": home, "away": away})
+            truth[eid] = md
+    return events, truth
+
+
+class MatchdayTests(unittest.TestCase):
+    def test_clean_season(self):
+        events, truth = round_robin("ABCDEFGHIJ")
+        self.assertEqual(api.assign_matchdays(events), truth)
+
+    def test_postponed_game_replayed_later_keeps_its_matchday(self):
+        events, truth = round_robin("ABCDEFGHIJ")
+        moved = next(e for e in events if truth[e["id"]] == 3)
+        moved["date"] = "2026-10-21T19:00Z"           # played between matchdays 10 and 11
+        self.assertEqual(api.assign_matchdays(events), truth)
+
+    def test_two_postponed_games_for_the_same_team(self):
+        events, truth = round_robin("ABCDEFGHIJKL")
+        a_games = [e for e in events if "A" in (e["home"], e["away"])]
+        a_games[1]["date"] = "2026-11-25T19:00Z"
+        a_games[4]["date"] = "2026-12-09T19:00Z"
+        self.assertEqual(api.assign_matchdays(events), truth)
+
+    def test_each_team_holds_each_matchday_once(self):
+        events, _ = round_robin("ABCDEFGH")
+        events[5]["date"] = "2027-01-02T19:00Z"
+        events[17]["date"] = "2026-12-30T19:00Z"
+        numbers = api.assign_matchdays(events)
+        seen = set()
+        for e in events:
+            if e["id"] in numbers:
+                for team in (e["home"], e["away"]):
+                    self.assertNotIn((team, numbers[e["id"]]), seen)
+                    seen.add((team, numbers[e["id"]]))
+
+    def test_stage_of(self):
+        self.assertEqual(api.stage_of({"season": {"slug": "round-of-16"}}), ("round-of-16", "Round of 16"))
+        self.assertEqual(api.stage_of({"season": {"slug": "2026-27-laliga"}}), ("", ""))
+        self.assertTrue(api.is_table_stage("league-phase"))
+        self.assertFalse(api.is_table_stage("quarterfinals"))
+
+
+def leg(mid, home, away, hs, as_, state="post", agg=("", ""), winner="", hp="", ap=""):
+    return {"id": mid, "leagueId": "uefa.champions", "date": f"2026-03-1{mid}T20:00Z", "state": state, "detail": "FT",
+            "clock": "", "leg": "", "round": "", "homeId": home, "awayId": away, "home": home, "away": away,
+            "homeLogo": "", "awayLogo": "", "homeScore": hs, "awayScore": as_, "homePens": hp, "awayPens": ap,
+            "homeWinner": False, "awayWinner": False, "venue": "", "aggHome": agg[0], "aggAway": agg[1],
+            "tieWinner": winner}
+
+
+class KnockoutTieTests(unittest.TestCase):
+    def test_two_legs_use_espn_aggregate_in_first_leg_team_order(self):
+        tie = api.build_tie([leg("1", "GAL", "LIV", "1", "0"),
+                             leg("2", "LIV", "GAL", "4", "0", agg=("4", "1"), winner="LIV")])
+        self.assertEqual([t["id"] for t in tie["teams"]], ["GAL", "LIV"])
+        self.assertEqual(tie["agg"], ["1", "4"])
+        self.assertEqual(tie["goals"], [["1", "0"], ["0", "4"]])
+        self.assertEqual(tie["winner"], "LIV")
+        self.assertEqual(tie["state"], "post")
+
+    def test_single_leg_on_penalties(self):
+        final = leg("1", "PSG", "ARS", "1", "1", winner="PSG", hp="4", ap="3")
+        tie = api.build_tie([final])
+        self.assertEqual(tie["goals"], [["1 (4)"], ["1 (3)"]])
+        self.assertEqual(tie["winner"], "PSG")
+
+    def test_upcoming_second_leg(self):
+        tie = api.build_tie([leg("1", "A", "B", "2", "0"), leg("2", "B", "A", "", "", state="pre")])
+        self.assertEqual(tie["state"], "pre")
+        self.assertEqual(tie["winner"], "")
+        self.assertEqual(tie["goals"], [["2", ""], ["0", ""]])
+
+
 if __name__ == "__main__":
     unittest.main()
