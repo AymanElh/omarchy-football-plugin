@@ -9,6 +9,7 @@ Rectangle {
   property var match: ({})
   property bool showDate: false
   property bool showLeague: false
+  property bool showRound: false
   property var favoriteIds: []
   property string perspectiveTeamId: ""
   signal activated()
@@ -56,7 +57,7 @@ Rectangle {
     spacing: Style.space(3)
 
     PText {
-      visible: root.showLeague || !!(root.match.round && root.showDate)
+      visible: root.showLeague || !!(root.match.round && (root.showDate || root.showRound))
       width: parent.width
       text: (root.showLeague ? (Model.findLeague(root.match.leagueId) ? Model.leagueName(root.match.leagueId) : (root.match.league || "")) : "")
             + (root.showLeague && root.match.round ? " · " : "") + (root.match.round || "")

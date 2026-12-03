@@ -143,6 +143,11 @@ def _expire():
     os._exit(0)
 
 
+def time_left():
+    """Seconds until the command deadline (large when none is set)."""
+    return 3600.0 if _deadline_at is None else _deadline_at - time.monotonic()
+
+
 def start_deadline(seconds):
     global _deadline_at
     _deadline_at = time.monotonic() + seconds
@@ -438,6 +443,29 @@ def normalize_event(event, league_hint=""):
     detail = clean_detail(state, status_type)
     if status_type.get("name") == "STATUS_HALFTIME":
         detail = "HT"
+    slug, stage = stage_of(event)
+    leg = ((competition.get("leg") or {}).get("displayValue") or "") if isinstance(competition.get("leg"), dict) else ""
+    leg = leg.replace(" Leg", " leg")[:20]
+    agg_home = agg_away = tie_winner = ""
+    series = competition.get("series") if isinstance(competition.get("series"), dict) else {}
+    for side in series.get("competitors") or []:
+        if not isinstance(side, dict):
+            continue
+        sid, agg = str(side.get("id", "")), side.get("aggregateScore")
+        if agg is not None and sid == home_id:
+            agg_home = score_text(agg)
+        elif agg is not None and sid == away_id:
+            agg_away = score_text(agg)
+        if side.get("winner") is True:
+            tie_winner = sid
+    if stage and not is_table_stage(slug):
+        round_label = stage + (" · " + leg if leg else "")
+    elif stage:
+        round_label = stage
+    elif slug or (event.get("season") or {}).get("slug"):
+        round_label = ""          # league season: matchday is added by annotate_rounds()
+    else:
+        round_label = event_round(event, competition)
     return {
         "id": str(event.get("id", "")),
         "leagueId": league_id,
@@ -448,7 +476,15 @@ def normalize_event(event, league_hint=""):
         "statusName": status_type.get("name", ""),
         "detail": detail,
         "clock": clock,
-        "round": event_round(event, competition),
+        "round": round_label,
+        "stage": stage,
+        "stageSlug": slug,
+        "leg": leg,
+        "aggHome": agg_home,
+        "aggAway": agg_away,
+        "tieWinner": tie_winner,
+        "homePens": score_text(home.get("shootoutScore")) if home.get("shootoutScore") is not None else "",
+        "awayPens": score_text(away.get("shootoutScore")) if away.get("shootoutScore") is not None else "",
         "homeId": home_id,
         "awayId": away_id,
         "home": home_team.get("shortDisplayName") or home_team.get("displayName") or "?",
@@ -509,7 +545,7 @@ def parse_botola_match(m):
         "id": str(m.get("id", "")), "leagueId": BOTOLA, "league": "Botola Pro",
         "leagueLogo": KNOWN_LEAGUE_LOGOS[BOTOLA], "date": status.get("utcTime", ""),
         "state": state, "statusName": "", "detail": detail, "clock": "",
-        "round": f"Round {round_name}" if str(round_name).isdigit() else str(round_name),
+        "round": f"Matchday {round_name}" if str(round_name).isdigit() else str(round_name),
         "homeId": home_id, "awayId": away_id,
         "home": home_obj.get("shortName") or home_obj.get("name") or "?",
         "away": away_obj.get("shortName") or away_obj.get("name") or "?",
@@ -615,10 +651,355 @@ def cmd_matches(leagues, date_text, favorite_ids):
             seen.add(match["id"])
             output.append(match)
     output.sort(key=lambda m: m.get("date") or "")
-    emit_answer(output)
+    emit_answer(annotate_rounds(output))
 
 
 CORE = "https://sports.core.api.espn.com/v2/sports/soccer/leagues"
+
+
+# --------------------------------------------------------------------------
+# Rounds: matchdays and knock-out stages
+# --------------------------------------------------------------------------
+
+STAGE_NAMES = {
+    "league-phase": "League Phase", "group-stage": "Group Stage", "knockout-round-playoffs": "Knockout Play-offs",
+    "round-of-32": "Round of 32", "round-of-16": "Round of 16", "quarterfinals": "Quarter-finals",
+    "semifinals": "Semi-finals", "final": "Final", "3rd-place-match": "3rd-Place Match",
+}
+_SEASON_SLUG = re.compile(r"(19|20)\d\d")
+
+
+def stage_of(event):
+    """('round-of-16', 'Round of 16') for a cup stage; ('', '') for a league season."""
+    season = event.get("season") if isinstance(event.get("season"), dict) else {}
+    slug = str(season.get("slug") or "")[:60]
+    if not slug or _SEASON_SLUG.search(slug):
+        return "", ""
+    return slug, STAGE_NAMES.get(slug) or slug.replace("-", " ").title()
+
+
+def is_table_stage(slug):
+    """Stages played as a table (each team meets several others) rather than as ties."""
+    return slug == "" or any(word in slug for word in ("league", "group", "regular"))
+
+
+def assign_matchdays(events):
+    """Matchday number for each event of one table stage.
+
+    `events` are dicts with id, date (ISO), home and away.  ESPN has no
+    matchday field, so it is derived from the fixture list:
+    1. a team's n-th match is normally its matchday n; games where both teams
+       agree on n, and that are played near the usual date of matchday n,
+       anchor that matchday;
+    2. every other game (postponed, rescheduled for a cup, replayed) goes to
+       the matchday both teams still need whose usual date is nearest.
+    Each team holds each matchday at most once."""
+    events = sorted((e for e in events if e.get("home") and e.get("away") and e.get("id")),
+                    key=lambda e: (e["date"], e["id"]))
+    if not events:
+        return {}
+
+    stamps = {}
+    for e in events:
+        parsed = parse_date(e["date"])
+        stamps[e["id"]] = parsed.timestamp() if parsed else 0.0
+
+    def stamp(e):
+        return stamps[e["id"]]
+
+    played, order = {}, {}
+    for e in events:
+        n_home, n_away = played.get(e["home"], 0) + 1, played.get(e["away"], 0) + 1
+        played[e["home"]], played[e["away"]] = n_home, n_away
+        order[e["id"]] = (n_home, n_away)
+    rounds = max(played.values())
+
+    def medians(pairs):
+        dates = {}
+        for e, n in pairs:
+            dates.setdefault(n, []).append(stamp(e))
+        return {n: sorted(v)[len(v) // 2] for n, v in dates.items()}
+
+    # The usual date of each matchday: the median date of the games whose two
+    # teams agree on the count (most games), filled in between for gaps.
+    usual = medians((e, order[e["id"]][0]) for e in events if order[e["id"]][0] == order[e["id"]][1])
+    known = sorted(usual)
+    for n in range(1, rounds + 1):
+        if n in usual or not known:
+            continue
+        before, after = [k for k in known if k < n], [k for k in known if k > n]
+        if before and after:
+            a, b = before[-1], after[0]
+            usual[n] = usual[a] + (usual[b] - usual[a]) * (n - a) / (b - a)
+        else:
+            usual[n] = usual[before[-1] if before else after[0]]
+    # Anchor every game played within 2.5 days of a matchday's usual date to
+    # that matchday (a matchday spans a long weekend or a midweek).  Games
+    # outside every window (replays) and games that would give a team the
+    # same matchday twice are left for the solver below.
+    window = 2.5 * 86400
+    candidate = {}
+    for e in events:
+        n = min(usual, key=lambda k: (abs(stamp(e) - usual[k]), k)) if usual else None
+        if n is not None and abs(stamp(e) - usual[n]) <= window:
+            candidate[e["id"]] = n
+    claims = {}
+    for e in events:
+        if e["id"] in candidate:
+            for team in (e["home"], e["away"]):
+                claims.setdefault((team, candidate[e["id"]]), []).append(e["id"])
+    clashes = {eid for ids in claims.values() if len(ids) > 1 for eid in ids}
+    out, holds = {}, {}
+    for e in events:
+        n = candidate.get(e["id"])
+        if n is not None and e["id"] not in clashes:
+            out[e["id"]] = n
+            holds.setdefault(e["home"], set()).add(n)
+            holds.setdefault(e["away"], set()).add(n)
+
+    def free_for(e):
+        taken = holds.get(e["home"], set()) | holds.get(e["away"], set())
+        return [n for n in range(1, rounds + 1) if n not in taken]
+
+    def gap(e, n):
+        return abs(stamp(e) - usual.get(n, 0.0))
+
+    def place(e, n):
+        out[e["id"]] = n
+        holds.setdefault(e["home"], set()).add(n)
+        holds.setdefault(e["away"], set()).add(n)
+
+    def unplace(e, n):
+        del out[e["id"]]
+        holds[e["home"]].discard(n)
+        holds[e["away"]].discard(n)
+
+    # The remaining games (postponed, rescheduled, replayed) form a small
+    # puzzle: give each a matchday both its teams still need, keeping the
+    # total distance from each matchday's usual date as small as possible.
+    # Branch and bound, most constrained game first, within a node budget.
+    rest = [e for e in events if e["id"] not in out]
+    best = {"cost": float("inf"), "plan": None}
+    budget = [0.0]                         # time.monotonic() the current search must stop by
+
+    def search(remaining, cost):
+        if time.monotonic() > budget[0]:
+            return
+        if not remaining:
+            if cost < best["cost"]:
+                best["cost"], best["plan"] = cost, {e["id"]: out[e["id"]] for e in rest}
+            return
+        choice, choice_opts, bound = None, None, cost
+        for e in remaining:
+            opts = free_for(e)
+            if not opts:
+                return
+            bound += min(gap(e, n) for n in opts)
+            if choice is None or len(opts) < len(choice_opts):
+                choice, choice_opts = e, opts
+        if bound >= best["cost"]:
+            return
+        others = [e for e in remaining if e is not choice]
+        for n in sorted(choice_opts, key=lambda k: (gap(choice, k), k)):
+            place(choice, n)
+            search(others, cost + gap(choice, n))
+            unplace(choice, n)
+
+    for _ in range(3):
+        if not rest:
+            break
+        best["cost"], best["plan"], budget[0] = float("inf"), None, time.monotonic() + 0.35
+        search(rest, 0.0)
+        if best["plan"] is not None:
+            break
+        # No completion: a date anchor of one of these teams must be wrong.
+        # Release the anchors of the teams whose games have no option left
+        # (or of every team involved if none is that obvious) and solve again.
+        dead = [e for e in rest if not free_for(e)]
+        teams = {t for e in (dead or rest) for t in (e["home"], e["away"])}
+        for e in events:
+            if e["id"] in out and (e["home"] in teams or e["away"] in teams):
+                unplace(e, out[e["id"]])
+        rest = [e for e in events if e["id"] not in out]
+    if rest:
+        if best["plan"] is not None:
+            for e in rest:
+                place(e, best["plan"][e["id"]])
+        else:
+            # No complete answer within the budget: nearest free matchday,
+            # most confident first; games left without one get no label.
+            pending = sorted(rest, key=lambda e: (min((gap(e, n) for n in free_for(e)), default=float("inf")), e["id"]))
+            for e in pending:
+                free = free_for(e)
+                if free:
+                    place(e, min(free, key=lambda k: (gap(e, k), k)))
+    return out
+
+
+def season_months(league):
+    """YYYYMM of every month with a scheduled match this season."""
+    data = fetch_json(f"{CORE}/{league}/calendar/ondays?lang=en&region=us", ttl=6 * 3600)
+    dates = ((data or {}).get("eventDate") or {}).get("dates") or []
+    return sorted({str(d)[:7].replace("-", "") for d in dates if re.match(r"\d{4}-\d{2}", str(d))})[:14]
+
+
+def month_events(league, month):
+    """Raw scoreboard events for one month (ESPN accepts YYYYMM)."""
+    ttl = 7 * 86400 if month < datetime.now().strftime("%Y%m") else 3 * 3600
+    data = fetch_json(f"{BASE}/{league}/scoreboard?dates={month}&limit=300", ttl=ttl) or {}
+    events = data.get("events") or []
+    return events[:MAX_PARSE_ITEMS] if isinstance(events, list) else []
+
+
+def round_numbers(league):
+    """{event id: [matchday, stage name]} for a competition's table stages (cached 3 h)."""
+    key = "rounds:v13:" + league
+    cached = _read_cache(key, 3 * 3600)
+    if isinstance(cached, dict):
+        return cached
+    months = season_months(league)
+    if not months:
+        return {}
+    stages = {}
+    for batch in parallel(lambda month: month_events(league, month), months, 8):
+        for event in batch:
+            if not isinstance(event, dict):
+                continue
+            slug, _ = stage_of(event)
+            if not is_table_stage(slug):
+                continue
+            competitors = ((event.get("competitions") or [{}])[0] or {}).get("competitors") or []
+            ids = {c.get("homeAway"): str((c.get("team") or {}).get("id", "")) for c in competitors if isinstance(c, dict)}
+            stages.setdefault(slug, {})[str(event.get("id", ""))] = {
+                "id": str(event.get("id", "")), "date": str(event.get("date") or ""),
+                "home": ids.get("home", ""), "away": ids.get("away", "")}
+    numbers = {}
+    for slug, events in stages.items():
+        stage = STAGE_NAMES.get(slug) or (slug.replace("-", " ").title() if slug else "")
+        for event_id, n in assign_matchdays(list(events.values())).items():
+            numbers[event_id] = [n, stage]
+    if not FAILURES:
+        _write_cache(key, numbers)
+    return numbers
+
+
+def annotate_rounds(matches, max_leagues=12):
+    """Add 'Matchday n' to league and league-phase/group matches."""
+    if time_left() < 10:
+        return matches
+    leagues = []
+    for m in matches:
+        league = m.get("leagueId") or ""
+        if league and league != BOTOLA and league != "all" and is_table_stage(m.get("stageSlug", "")) \
+                and league not in leagues:
+            leagues.append(league)
+    leagues = leagues[:max_leagues]
+    numbers = dict(zip(leagues, parallel(round_numbers, leagues, 4)))
+    for m in matches:
+        entry = (numbers.get(m.get("leagueId")) or {}).get(m.get("id"))
+        if isinstance(entry, list) and len(entry) == 2 and is_table_stage(m.get("stageSlug", "")):
+            n, stage = entry
+            stage = m.get("stage") or stage
+            m["round"] = (stage + " · " if stage else "") + f"Matchday {n}"
+    return matches
+
+
+def cmd_knockout(league, anchor=""):
+    """Knock-out stages of a cup: each stage with its ties, legs and aggregates.
+
+    `anchor` (YYYYMMDD) picks another season; by default the current one."""
+    if not re.fullmatch(r"[a-z0-9._]{2,40}", league or "") or league == BOTOLA:
+        emit_answer({"league": league, "stages": []})
+        return
+    anchor = anchor if re.fullmatch(r"\d{8}", anchor or "") else ""
+    data = fetch_json(f"{BASE}/{league}/scoreboard" + (f"?dates={anchor}" if anchor else ""), ttl=6 * 3600) or {}
+    calendar = ((data.get("leagues") or [{}])[0] or {}).get("calendar") or []
+    entries = calendar[0].get("entries") if calendar and isinstance(calendar[0], dict) else []
+    stages = []
+    for entry in (entries or [])[:20]:
+        label = str(entry.get("label") or "")[:60]
+        if not label or any(word in label.lower() for word in ("group", "league", "regular")):
+            continue
+        start, end = parse_date(entry.get("startDate")), parse_date(entry.get("endDate"))
+        if start and end:
+            stages.append({"name": STAGE_NAMES.get(label.lower().replace(" ", "-")) or label.replace("Rd of", "Round of"),
+                           "detail": str(entry.get("detail") or "")[:40], "start": start, "end": end})
+    if not stages:
+        emit_answer({"league": league, "stages": []})
+        return
+    months, cursor = [], stages[0]["start"].replace(day=1)
+    while cursor <= stages[-1]["end"] and len(months) < 18:
+        months.append(cursor.strftime("%Y%m"))
+        cursor = (cursor + timedelta(days=32)).replace(day=1)
+    matches, seen = [], set()
+    for batch in parallel(lambda month: month_events(league, month), months, 8):
+        for event in batch:
+            m = normalize_event(event, league)
+            if m and m["id"] not in seen:
+                seen.add(m["id"])
+                matches.append(m)
+    matches.sort(key=lambda m: m.get("date") or "")
+    now = datetime.now(timezone.utc)
+    out = []
+    for stage in stages:
+        ties = {}
+        for m in matches:
+            when = parse_date(m["date"])
+            if not when or not (stage["start"] <= when < stage["end"]) or is_table_stage(m.get("stageSlug", "x")):
+                continue
+            ties.setdefault(frozenset((m["homeId"], m["awayId"])), []).append(m)
+        built = [build_tie(legs) for legs in list(ties.values())[:64]]
+        if built and all(t["state"] == "post" for t in built):
+            state = "done"
+        elif stage["start"] <= now < stage["end"] or any(t["state"] == "in" for t in built):
+            state = "current"
+        else:
+            state = "done" if stage["end"] <= now else "upcoming"
+        out.append({"name": stage["name"], "detail": stage["detail"], "start": stage["start"].isoformat(),
+                    "end": stage["end"].isoformat(), "state": state, "ties": built})
+    emit_answer({"league": league, "stages": out})
+
+
+def build_tie(legs):
+    """One knock-out tie from its legs (one or two matches between two teams)."""
+    legs = legs[:3]
+    first = legs[0]
+    teams = [{"id": first["homeId"], "name": first["home"], "logo": first["homeLogo"]},
+             {"id": first["awayId"], "name": first["away"], "logo": first["awayLogo"]}]
+    last = legs[-1]
+    agg = ["", ""]
+    if last.get("aggHome") or last.get("aggAway"):
+        flip = last["homeId"] != teams[0]["id"]
+        agg = [last["aggAway"], last["aggHome"]] if flip else [last["aggHome"], last["aggAway"]]
+    elif len(legs) > 1 and all(l["state"] == "post" for l in legs):
+        totals = [0, 0]
+        for l in legs:
+            scores = {l["homeId"]: l["homeScore"], l["awayId"]: l["awayScore"]}
+            for i, team in enumerate(teams):
+                try:
+                    totals[i] += int(scores.get(team["id"]) or 0)
+                except ValueError:
+                    pass
+        agg = [str(totals[0]), str(totals[1])]
+    winner = last.get("tieWinner") or ""
+    if not winner and last["state"] == "post" and len(legs) == 1:
+        winner = last["homeId"] if last.get("homeWinner") else (last["awayId"] if last.get("awayWinner") else "")
+    if any(l["state"] == "in" for l in legs):
+        state = "in"
+    elif all(l["state"] == "post" for l in legs) and (winner or len(legs) > 1):
+        state = "post"
+    else:
+        state = "pre"
+    keep = ("id", "leagueId", "date", "state", "detail", "clock", "leg", "round", "homeId", "awayId", "home", "away",
+            "homeLogo", "awayLogo", "homeScore", "awayScore", "homePens", "awayPens", "homeWinner", "awayWinner", "venue")
+    goals = [[], []]                       # each team's goals in each leg, in leg order
+    for l in legs:
+        by_team = {l["homeId"]: (l["homeScore"], l["homePens"]), l["awayId"]: (l["awayScore"], l["awayPens"])}
+        for i, team in enumerate(teams):
+            score, pens = by_team.get(team["id"], ("", ""))
+            goals[i].append(score + (f" ({pens})" if pens else ""))
+    return {"teams": teams, "agg": agg, "winner": winner, "state": state, "goals": goals,
+            "legs": [{k: l.get(k, "") for k in keep} for l in legs]}
 
 
 def league_match_days(league):
@@ -672,7 +1053,7 @@ def cmd_league_matches(league, count=10):
             seen.add(m["id"])
             matches.append(m)
     matches.sort(key=lambda m: m.get("date") or "")
-    emit_answer({"matches": matches, "daysShown": min(count, len(days)), "daysLeft": len(days)})
+    emit_answer({"matches": annotate_rounds(matches), "daysShown": min(count, len(days)), "daysLeft": len(days)})
 
 
 # --------------------------------------------------------------------------
@@ -750,7 +1131,7 @@ def cmd_team_matches(specs_text, past=5, upcoming=10):
                 item["teamId"] = team_id
                 output.append(item)
     output.sort(key=lambda m: m.get("date") or "")
-    emit_answer(output)
+    emit_answer(annotate_rounds(output))
 
 
 def search_espn_teams(query):
@@ -1066,6 +1447,34 @@ def fotmob_match_for(date_text, home_name, away_name):
     return None
 
 
+def details_round(header, comp, home_id, away_id):
+    """Round fields for a match summary: its stage comes from the season name
+    ('2025-26 UEFA Champions League, Round of 16') and its leg and aggregate
+    from the competition."""
+    name = str((header.get("season") or {}).get("name") or "")
+    stage = name.rsplit(",", 1)[1].strip()[:40] if "," in name else ""
+    table = not stage or is_table_stage(stage.lower().replace(" ", "-"))
+    leg_info = comp.get("leg") if isinstance(comp.get("leg"), dict) else {}
+    leg = str(leg_info.get("displayValue") or "").replace(" Leg", " leg")[:20]
+    out = {"stage": stage, "stageSlug": stage.lower().replace(" ", "-") if stage else "", "leg": leg,
+           "aggHome": "", "aggAway": "", "tieWinner": ""}
+    series = comp.get("series")
+    series = series[0] if isinstance(series, list) and series else series
+    for side in (series or {}).get("competitors") or [] if isinstance(series, dict) else []:
+        sid = str(side.get("id", ""))
+        if side.get("aggregateScore") is not None:
+            out["aggHome" if sid == home_id else "aggAway"] = score_text(side.get("aggregateScore"))
+        if side.get("winner") is True:
+            out["tieWinner"] = sid
+    if stage and not table:
+        out["round"] = stage + (" · " + leg if leg else "")
+    elif stage:
+        out["round"] = stage
+    else:
+        out["round"] = "" if (header.get("season") or {}).get("name") else event_round(header, comp)
+    return out
+
+
 def fetch_espn_match_details(league, match_id):
     data = fetch_json(f"{BASE}/{league}/summary?event={match_id}", ttl=15)
     if not data:
@@ -1151,7 +1560,7 @@ def fetch_espn_match_details(league, match_id):
     return {
         "id": str(match_id), "leagueId": league,
         "leagueName": LEAGUES.get(league) or (header.get("league") or {}).get("name") or display_league_name(league),
-        "round": event_round(header, comp), "date": date_text, "state": state, "detail": detail,
+        **details_round(header, comp, home_id, away_id), "date": date_text, "state": state, "detail": detail,
         "home": home_team.get("shortDisplayName") or home_team.get("displayName") or "Home",
         "away": away_team.get("shortDisplayName") or away_team.get("displayName") or "Away",
         "homeId": home_id, "awayId": away_id,
@@ -1349,6 +1758,9 @@ def cmd_match_details(league, match_id):
     else:
         result = fetch_espn_match_details(league or "all", match_id)
     if result:
+        if league != BOTOLA:
+            result.setdefault("leagueId", league)
+            annotate_rounds([result], max_leagues=1)
         espn_us = []
         if league != BOTOLA:
             espn_us = espn_us_broadcasts(fetch_json(f"{BASE}/{league or 'all'}/summary?event={match_id}", ttl=15))
@@ -1628,6 +2040,8 @@ def main():
         cmd_team_matches(arg(0), arg(1, 5), arg(2, 10))
     elif command == "pulse":
         cmd_pulse(arg(0), arg(1), arg(2, "{}"))
+    elif command == "knockout":
+        cmd_knockout(arg(0), arg(1))
     elif command == "standings":
         cmd_standings(arg(0, "esp.1"))
     elif command == "match-details":

@@ -45,6 +45,7 @@ Panel {
   property string fixturesLeague: selectedLeagues.length ? selectedLeagues[0] : ""
   property int fixturesDays: 10            // match days loaded in Fixtures; "Show more" adds 10
   property string tableLeague: selectedLeagues.length ? selectedLeagues[0] : ""
+  property string tableMode: "table"       // table | knockout (Table tab)
   property int clockTick: 0
 
   // cache: key -> { data, time }
@@ -115,7 +116,7 @@ Panel {
     if (t === "week") return "week|" + selectedLeagues.join(",") + "|" + weekRange()
     if (t === "teams") return "teams|" + Model.teamSpecs(favoriteTeams)
     if (t === "fixtures") return "fix|" + fixturesLeague + "|" + fixturesDays
-    if (t === "table") return "table|" + tableLeague
+    if (t === "table") return (tableView === "knockout" ? "ko|" : "table|") + tableLeague
     return ""
   }
   function argsFor(key) {
@@ -124,6 +125,7 @@ Panel {
     if (parts[0] === "teams") return ["team-matches", parts[1], "6", "10"]
     if (parts[0] === "fix") return ["league-matches", parts[1], parts[2]]
     if (parts[0] === "table") return ["standings", parts[1]]
+    if (parts[0] === "ko") return ["knockout", parts[1]]
     if (parts[0] === "md") return ["match-details", parts[1], parts[2]]
     return []
   }
@@ -168,7 +170,8 @@ Panel {
   function request(key, force) {
     if (!key || key.split("|")[1] === "") return
     if (!force && isFresh(key, 15000)) return
-    var fetcher = key.indexOf("table|") === 0 ? tableFetcher : (key.indexOf("md|") === 0 ? detailsFetcher : listFetcher)
+    var fetcher = (key.indexOf("table|") === 0 || key.indexOf("ko|") === 0) ? tableFetcher
+                  : (key.indexOf("md|") === 0 ? detailsFetcher : listFetcher)
     fetcher.request(key, argsFor(key))
   }
   function refreshCurrent(force) {
@@ -176,6 +179,11 @@ Panel {
     if ((tab === "today" || tab === "week") && selectedLeagues.length === 0) return
     if (tab === "teams" && favoriteTeams.length === 0) return
     request(currentKey, force === true)
+    if (tab === "table") {
+      // Fetch the other half too, so the Table/Knockout switch knows what exists.
+      var other = (tableView === "knockout" ? "table|" : "ko|") + tableLeague
+      if (tableLeague && !isFresh(other, 600000)) warmFetcher.request(other, argsFor(other))
+    }
   }
   function refreshAll() { refreshCurrent(true); runPulse() }
   function prefetch() {
@@ -309,7 +317,35 @@ Panel {
   }
   function setFixturesLeague(id) { fixturesLeague = id; fixturesDays = 10; refreshCurrent() }
   function moreFixtures() { fixturesDays += 10; refreshCurrent() }
-  function setTableLeague(id) { tableLeague = id; refreshCurrent() }
+  function setTableLeague(id) { tableLeague = id; tableMode = "table"; refreshCurrent() }
+  function setTableMode(mode) { tableMode = mode; refreshCurrent() }
+  // Knock-out data for the Table tab's competition, and which view to show:
+  // a cup without a table opens straight on its knock-out rounds.
+  readonly property var koStages: {
+    cacheVersion
+    var e = cache["ko|" + tableLeague]
+    return e && e.data && Array.isArray(e.data.stages) ? e.data.stages : []
+  }
+  readonly property bool hasStandings: {
+    cacheVersion
+    var e = cache["table|" + tableLeague]
+    return !!(e && Array.isArray(e.data) && e.data.length > 0)
+  }
+  readonly property bool standingsEmpty: {
+    cacheVersion
+    var e = cache["table|" + tableLeague]
+    return !!(e && Array.isArray(e.data) && e.data.length === 0)
+  }
+  readonly property string tableView: (tableMode === "knockout" || (standingsEmpty && koStages.length > 0)) ? "knockout" : "table"
+  function tieLegLabel(tie) {
+    for (var i = 0; i < tie.legs.length; i++) if (tie.legs[i].state !== "post") return Model.shortWhen(tie.legs[i].date)
+    return ""
+  }
+  function openTie(tie) {
+    var legs = tie.legs || []
+    for (var i = 0; i < legs.length; i++) if (legs[i].state !== "post") { openMatch(legs[i]); return }
+    if (legs.length) openMatch(legs[legs.length - 1])
+  }
 
   function isFavorite(id) { return favoriteIds.indexOf(String(id)) >= 0 }
   function toggleFavorite(team) {
@@ -859,6 +895,25 @@ Panel {
               }
             }
 
+            // ---- table: standings / knock-out switch ----
+            Row {
+              visible: root.tab === "table" && root.koStages.length > 0
+              spacing: Style.space(6)
+              Chip {
+                visible: !root.standingsEmpty
+                text: "Table"
+                trailing: "󰓫"
+                selected: root.tableView === "table"
+                onClicked: root.setTableMode("table")
+              }
+              Chip {
+                text: "Knockout"
+                trailing: "󰙅"
+                selected: root.tableView === "knockout"
+                onClicked: root.setTableMode("knockout")
+              }
+            }
+
             // ---- empty / loading states ----
             Rectangle {
               id: stateBox
@@ -873,6 +928,7 @@ Panel {
                 if (root.tab === "week" && root.currentData.length === 0) return "No matches in the next 7 days."
                 if (root.tab === "teams" && root.teamTabMatches("upcoming").length === 0 && root.teamTabMatches("result").length === 0) return "No matches found."
                 if (root.tab === "fixtures" && root.currentData.length === 0) return "No fixtures left this season."
+                if (root.tab === "table" && root.tableView === "knockout") return root.koStages.length ? "" : "No knock-out rounds for this competition."
                 if (root.tab === "table" && root.currentData.length === 0) return "No table for this competition (cups and knockouts have none)."
                 return ""
               }
@@ -948,6 +1004,7 @@ Panel {
                     width: bodyColumn.width
                     match: modelData
                     showLeague: root.tab === "week"
+                    showRound: root.tab === "fixtures"
                     favoriteIds: root.favoriteIds
                     onActivated: root.openMatch(modelData)
                   }
@@ -1019,7 +1076,7 @@ Panel {
 
             // ---- table ----
             Rectangle {
-              visible: root.tab === "table" && root.currentData.length > 0
+              visible: root.tab === "table" && root.tableView === "table" && root.currentData.length > 0
               width: parent.width
               implicitHeight: tableCol.implicitHeight + Style.space(12)
               radius: Style.cornerRadius
@@ -1111,7 +1168,7 @@ Panel {
               }
             }
             Flow {
-              visible: root.tab === "table" && root.zoneLegend().length > 0
+              visible: root.tab === "table" && root.tableView === "table" && root.zoneLegend().length > 0
               width: parent.width
               spacing: Style.space(12)
               Repeater {
@@ -1121,6 +1178,167 @@ Panel {
                   spacing: Style.space(5)
                   Rectangle { width: Style.space(10); height: width; radius: 2; color: modelData.color; anchors.verticalCenter: parent.verticalCenter }
                   PText { text: modelData.note; font.pixelSize: Style.font.caption; color: Commons.Color.muted; anchors.verticalCenter: parent.verticalCenter }
+                }
+              }
+            }
+          }
+
+          // ================================================== KNOCK-OUT VIEW (Table tab)
+          Column {
+            visible: root.view === "main" && root.tab === "table" && root.tableView === "knockout" && root.koStages.length > 0
+            width: parent.width
+            spacing: Style.space(12)
+            Repeater {
+              model: root.tab === "table" && root.tableView === "knockout" ? root.koStages : []
+              delegate: Column {
+                id: stageCol
+                required property var modelData
+                readonly property bool twoLegs: {
+                  for (var i = 0; i < modelData.ties.length; i++) if (modelData.ties[i].legs.length > 1) return true
+                  return false
+                }
+                width: parent.width
+                spacing: Style.space(5)
+                Item {
+                  width: parent.width
+                  height: Style.space(24)
+                  Row {
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Style.space(8)
+                    PText { text: stageCol.modelData.name; font.bold: true; color: root.accent; anchors.verticalCenter: parent.verticalCenter }
+                    PText { text: stageCol.modelData.detail; color: Commons.Color.muted; font.pixelSize: Style.font.caption; anchors.verticalCenter: parent.verticalCenter }
+                  }
+                  Rectangle {
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: stageCol.modelData.state === "current"
+                    width: nowText.implicitWidth + Style.space(12)
+                    height: nowText.implicitHeight + Style.space(4)
+                    radius: height / 2
+                    color: root.tint(root.accent, 0.18)
+                    PText { id: nowText; anchors.centerIn: parent; text: "Now"; font.pixelSize: Style.font.caption; font.bold: true; color: root.accent }
+                  }
+                }
+                // column captions for two-legged ties
+                Row {
+                  visible: stageCol.twoLegs
+                  anchors.right: parent.right
+                  anchors.rightMargin: Style.space(10)
+                  Repeater {
+                    model: ["1st", "2nd", "Agg"]
+                    delegate: PText {
+                      required property string modelData
+                      width: Style.space(40)
+                      horizontalAlignment: Text.AlignHCenter
+                      text: modelData
+                      font.pixelSize: Style.font.caption
+                      color: Commons.Color.muted
+                    }
+                  }
+                }
+                Rectangle {
+                  visible: stageCol.modelData.ties.length === 0
+                  width: parent.width
+                  height: Style.space(40)
+                  radius: Style.cornerRadius
+                  color: root.tint(root.fg, 0.03)
+                  border.width: 1
+                  border.color: root.tint(root.fg, 0.07)
+                  PText {
+                    anchors.centerIn: parent
+                    text: stageCol.modelData.state === "upcoming" ? "Draw pending" : "No ties"
+                    color: Commons.Color.muted
+                    font.pixelSize: Style.font.bodySmall
+                  }
+                }
+                Repeater {
+                  model: stageCol.modelData.ties
+                  delegate: Rectangle {
+                    id: tieCard
+                    required property var modelData
+                    width: stageCol.width
+                    height: tieRows.implicitHeight + Style.space(12)
+                    radius: Style.cornerRadius
+                    color: tieMouse.containsMouse ? root.tint(root.fg, 0.07) : root.tint(root.fg, 0.035)
+                    border.width: 1
+                    border.color: modelData.state === "in" ? root.liveColor : root.tint(root.fg, 0.08)
+                    Column {
+                      id: tieRows
+                      anchors.left: parent.left
+                      anchors.right: parent.right
+                      anchors.verticalCenter: parent.verticalCenter
+                      anchors.leftMargin: Style.space(10)
+                      anchors.rightMargin: Style.space(10)
+                      spacing: Style.space(4)
+                      Repeater {
+                        model: [0, 1]
+                        delegate: Item {
+                          id: teamRow
+                          required property int modelData
+                          readonly property var team: tieCard.modelData.teams[modelData]
+                          readonly property bool won: tieCard.modelData.winner !== "" && tieCard.modelData.winner === team.id
+                          readonly property bool lost: tieCard.modelData.winner !== "" && !won
+                          width: parent.width
+                          height: Style.space(22)
+                          Row {
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: Style.space(8)
+                            TeamLogo { size: Style.space(18); source: teamRow.team.logo; name: teamRow.team.name; anchors.verticalCenter: parent.verticalCenter }
+                            PText {
+                              text: teamRow.team.name
+                              font.bold: teamRow.won
+                              opacity: teamRow.lost ? 0.55 : 1
+                              color: root.isFavorite(teamRow.team.id) ? root.accent : root.fg
+                              anchors.verticalCenter: parent.verticalCenter
+                            }
+                            PText {
+                              visible: teamRow.won
+                              text: "󰄬"
+                              color: root.accent
+                              font.pixelSize: Style.font.caption
+                              anchors.verticalCenter: parent.verticalCenter
+                            }
+                          }
+                          Row {
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            Repeater {
+                              model: stageCol.twoLegs ? [0, 1] : [0]
+                              delegate: PText {
+                                required property int modelData
+                                width: Style.space(40)
+                                horizontalAlignment: Text.AlignHCenter
+                                text: {
+                                  var g = tieCard.modelData.goals[teamRow.modelData] || []
+                                  return modelData < g.length && g[modelData] !== "" ? g[modelData] : "–"
+                                }
+                                opacity: teamRow.lost ? 0.55 : 1
+                                color: root.fg
+                              }
+                            }
+                            PText {
+                              visible: stageCol.twoLegs
+                              width: Style.space(40)
+                              horizontalAlignment: Text.AlignHCenter
+                              text: tieCard.modelData.agg[teamRow.modelData] || "–"
+                              font.bold: true
+                              color: teamRow.won ? root.accent : root.fg
+                              opacity: teamRow.lost ? 0.55 : 1
+                            }
+                          }
+                        }
+                      }
+                      PText {
+                        visible: tieCard.modelData.state !== "post" && root.tieLegLabel(tieCard.modelData) !== ""
+                        text: (tieCard.modelData.state === "in" ? "● Live" : "󰃭 " + root.tieLegLabel(tieCard.modelData))
+                        color: tieCard.modelData.state === "in" ? root.liveColor : Commons.Color.muted
+                        font.pixelSize: Style.font.caption
+                      }
+                    }
+                    MouseArea { id: tieMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.openTie(tieCard.modelData) }
+                  }
                 }
               }
             }
@@ -1464,6 +1682,14 @@ Panel {
                         font.bold: root.activeMatch && root.activeMatch.state === "in"
                         color: (root.activeMatch && root.activeMatch.state === "in") ? root.liveColor : root.fg
                       }
+                    }
+                    PText {
+                      visible: !!(root.matchDetails && (root.matchDetails.aggHome || root.matchDetails.aggAway))
+                      anchors.horizontalCenter: parent.horizontalCenter
+                      text: root.matchDetails ? "Agg " + (root.matchDetails.aggHome || "0") + " – " + (root.matchDetails.aggAway || "0") : ""
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                      color: root.accent
                     }
                   }
                   Column {
